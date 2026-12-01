@@ -372,19 +372,11 @@ export async function getResumenExtendido(tcDolar: number) {
     crypto: (valorCryptoUSD / totalUSD) * 100
   } : { pesos: 0, dolares: 0, crypto: 0 }
 
-  const historicoGanancias = await getHistoricoGanancias()
-  const mesesCubiertosPorBalance = new Set(historicoGanancias.map(h => h.mes))
-  const ultimoValorBalance = historicoGanancias.length > 0 ? historicoGanancias[historicoGanancias.length - 1].saldo : null
-  const { ultimoValor, sumaAnioActual, lista: snapshots } = await leerSnapshots(mesesCubiertosPorBalance, ultimoValorBalance)
+  const { historicoGanancias, ultimoValor, sumaAnioActual, snapshots, mesAbierto } = await leerCierres()
   const totalHistorico = historicoGanancias.reduce((acc, h) => acc + (Number(h.ganancia) || 0), 0)
 
-  const ahora = new Date()
-  const mesActualNombre = MESES[ahora.getMonth()]
-  const anioActual = ahora.getFullYear()
-  const mesYaCerrado = snapshots.some(s => s.mes === mesActualNombre && s.anio === anioActual)
-
-  const mesEnCurso = (!mesYaCerrado && ultimoValor !== null) ? {
-    mes: mesActualNombre,
+  const mesEnCurso = (mesAbierto && ultimoValor !== null) ? {
+    mes: mesAbierto.mes,
     ganancia: totalUSD - ultimoValor,
     saldo: totalUSD
   } : null
@@ -403,16 +395,46 @@ export async function getResumenExtendido(tcDolar: number) {
   }
 }
 
+/** Mes y año actuales en hora de Argentina (el server corre en UTC). */
+function mesAnioActualAR(): { mesIdx: number, anio: number } {
+  const partes = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Argentina/Buenos_Aires', year: 'numeric', month: 'numeric' }).formatToParts(new Date())
+  const get = (t: string) => Number(partes.find(p => p.type === t)?.value)
+  return { mesIdx: get('month') - 1, anio: get('year') }
+}
+
+/**
+ * Lee Balance + Snapshots una sola vez y determina qué mes está abierto:
+ * el mes anterior si todavía no se cerró (ej. cerrar Noviembre el 1/12),
+ * si no el mes actual. null si ambos ya están cerrados.
+ */
+async function leerCierres() {
+  const historicoGanancias = await getHistoricoGanancias()
+  const mesesCubiertosPorBalance = new Set(historicoGanancias.map(h => h.mes))
+  const ultimoValorBalance = historicoGanancias.length > 0 ? historicoGanancias[historicoGanancias.length - 1].saldo : null
+  const { ultimoValor, sumaAnioActual, lista: snapshots } = await leerSnapshots(mesesCubiertosPorBalance, ultimoValorBalance)
+
+  const { mesIdx, anio } = mesAnioActualAR()
+  const estaCerrado = (idx: number, a: number) =>
+    (a === anio && mesesCubiertosPorBalance.has(MESES[idx])) ||
+    snapshots.some(s => String(s.mes).toUpperCase() === MESES[idx] && s.anio === a)
+
+  const prevIdx = (mesIdx + 11) % 12
+  const prevAnio = mesIdx === 0 ? anio - 1 : anio
+  let mesAbierto: { mes: string, anio: number } | null = null
+  if (!estaCerrado(prevIdx, prevAnio)) mesAbierto = { mes: MESES[prevIdx], anio: prevAnio }
+  else if (!estaCerrado(mesIdx, anio)) mesAbierto = { mes: MESES[mesIdx], anio }
+
+  return { historicoGanancias, ultimoValor, sumaAnioActual, snapshots, mesAbierto }
+}
+
 export async function cerrarMes(tcDolar: number) {
   const resumen = await getResumenExtendido(tcDolar)
-  const { ultimoValor } = await leerSnapshots()
+  const { ultimoValor, mesAbierto } = await leerCierres()
+  if (!mesAbierto) throw new Error('El mes anterior y el actual ya están cerrados.')
+
   await ensureSheetExists(SHEET_SNAPSHOTS, ['Fecha', 'Mes', 'Año', 'Valor Total USD', 'Ganancia vs mes anterior'])
-
   const ganancia = ultimoValor !== null ? resumen.valorTotalUSD - ultimoValor : null
+  await appendValues(SHEET_SNAPSHOTS, [new Date().toISOString(), mesAbierto.mes, mesAbierto.anio, resumen.valorTotalUSD, ganancia])
 
-  const ahora = new Date()
-  const mesNombre = MESES[ahora.getMonth()]
-  await appendValues(SHEET_SNAPSHOTS, [ahora.toISOString(), mesNombre, ahora.getFullYear(), resumen.valorTotalUSD, ganancia])
-
-  return { ok: true, valorTotalUSD: resumen.valorTotalUSD, ganancia, mes: mesNombre }
+  return { ok: true, valorTotalUSD: resumen.valorTotalUSD, ganancia, mes: mesAbierto.mes }
 }
